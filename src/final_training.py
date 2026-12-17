@@ -172,22 +172,48 @@ def cnn_forward(model, inputs):
     return model(inputs)
 
 
+def tune_neural(name, build_model, forward, loader, train, val, rates, epochs):
+    best_model, best_settings, best_score = None, None, -1.0
+    trials = []
+    for rate in rates:
+        torch.manual_seed(SEED)
+        model = build_model()
+        settings = fit_neural(
+            name,
+            model,
+            forward,
+            loader(train, True),
+            loader(val),
+            val["target"],
+            lr=rate,
+            epochs=epochs,
+        )
+        score = max(settings["val_macro_f1_by_epoch"])
+        trials.append({"learning_rate": rate, "val_macro_f1": score})
+        if score > best_score:
+            best_model, best_settings, best_score = model, settings, score
+    best_settings["trials"] = trials
+    return best_model, best_settings
+
+
 def train_cnn(train, val):
     vocabulary = build_vocabulary(train["clean_text"])
-    model = CNNClassifier(len(vocabulary), embed_dim=64, n_filters=64)
+
+    def build_model():
+        return CNNClassifier(len(vocabulary), embed_dim=64, n_filters=64)
 
     def loader(part, shuffle=False):
         inputs = encode_texts(part["clean_text"], vocabulary)
         return make_loader((inputs,), part["target"], shuffle)
 
-    settings = fit_neural(
+    model, settings = tune_neural(
         "CNN",
-        model,
+        build_model,
         cnn_forward,
-        loader(train, True),
-        loader(val),
-        val["target"],
-        lr=0.001,
+        loader,
+        train,
+        val,
+        rates=(0.001, 0.0005),
         epochs=8,
     )
     return model, vocabulary, loader, settings
@@ -199,15 +225,18 @@ def bert_forward(model, input_ids, attention_mask):
 
 def train_bert(train, val):
     tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT, revision=REVISION)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        CHECKPOINT,
-        revision=REVISION,
-        num_labels=2,
-        id2label=dict(enumerate(CLASS_NAMES)),
-    )
-    model.base_model.embeddings.requires_grad_(False)
-    for layer in model.base_model.encoder.layer[:-1]:
-        layer.requires_grad_(False)
+
+    def build_model():
+        model = AutoModelForSequenceClassification.from_pretrained(
+            CHECKPOINT,
+            revision=REVISION,
+            num_labels=2,
+            id2label=dict(enumerate(CLASS_NAMES)),
+        )
+        model.base_model.embeddings.requires_grad_(False)
+        for layer in model.base_model.encoder.layer[:-1]:
+            layer.requires_grad_(False)
+        return model
 
     def loader(part, shuffle=False):
         inputs = tokenizer(
@@ -220,14 +249,14 @@ def train_bert(train, val):
         tensors = (inputs["input_ids"], inputs["attention_mask"])
         return make_loader(tensors, part["target"], shuffle)
 
-    settings = fit_neural(
+    model, settings = tune_neural(
         "RuBERT-tiny2",
-        model,
+        build_model,
         bert_forward,
-        loader(train, True),
-        loader(val),
-        val["target"],
-        lr=0.0003,
+        loader,
+        train,
+        val,
+        rates=(0.0003, 0.0001),
         epochs=5,
     )
     settings.update(
@@ -242,7 +271,24 @@ def train_bert(train, val):
     return model, tokenizer, loader, settings
 
 
-def train_all(data_path, output, source_commit):
+def add_voice_examples(train, val, test, path):
+    voices = pd.read_csv(path, keep_default_na=False)
+    if not voices["source_index"].isin(train.index).all():
+        raise ValueError("Voice examples must come from the training split.")
+    voices["target"] = voices["label"].map(CLASS_NAMES.index)
+    if (
+        voices["target"]
+        != train.loc[voices["source_index"], "target"].to_numpy()
+    ).any():
+        raise ValueError("Voice labels must match their source messages.")
+    voices["clean_text"] = voices["text"].map(clean_text)
+    heldout = pd.concat([val["clean_text"], test["clean_text"]])
+    if voices["clean_text"].isin(heldout).any():
+        raise ValueError("A voice example matches a held-out text.")
+    return pd.concat([train, voices], ignore_index=True), voices
+
+
+def train_all(data_path, output, source_commit, augmentation_path):
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
@@ -254,6 +300,7 @@ def train_all(data_path, output, source_commit):
         }
         for split, part in zip(("train", "val", "test"), (train, val, test))
     }
+    train, voices = add_voice_examples(train, val, test, augmentation_path)
     print(split_counts, flush=True)
     classical, classical_settings = fit_classical(train, val)
     cnn, vocabulary, cnn_loader, cnn_settings = train_cnn(train, val)
@@ -321,6 +368,10 @@ def train_all(data_path, output, source_commit):
         "class_names": CLASS_NAMES,
         "positive_class": "spam",
         "splits": split_counts,
+        "voice_augmentation": {
+            name: int((voices["target"] == index).sum())
+            for index, name in enumerate(CLASS_NAMES)
+        },
         "selected": selected,
         "models": results,
     }
@@ -339,5 +390,14 @@ if __name__ == "__main__":
     parser.add_argument("--data", type=Path, default=Path("data/dataset.csv"))
     parser.add_argument("--output", type=Path, default=Path("results/final"))
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument(
+        "--augmentation",
+        type=Path,
+        default=Path("data/voice_augmentation.csv"),
+    )
     args = parser.parse_args()
-    print(train_all(args.data, args.output, args.source_commit))
+    print(
+        train_all(
+            args.data, args.output, args.source_commit, args.augmentation
+        )
+    )
