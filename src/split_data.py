@@ -6,7 +6,7 @@
 будет нечестным. val (валидация) используется для подбора весов ансамбля,
 test — только для финальной оценки, его модели не видят во время обучения.
 
-Разбиение стратифицированное (сохраняет пропорцию spam/clickbait в каждой части).
+Стратификация сохраняет пропорцию spam/clickbait в каждой части.
 
 Запуск:
     python src/split_data.py
@@ -28,14 +28,21 @@ def main():
         df, test_size=0.30, stratify=df["label"], random_state=RANDOM_STATE
     )
     val_df, test_df = train_test_split(
-        temp_df, test_size=0.50, stratify=temp_df["label"], random_state=RANDOM_STATE
+        temp_df,
+        test_size=0.50,
+        stratify=temp_df["label"],
+        random_state=RANDOM_STATE,
     )
 
     train_df.to_csv("data/train.csv", index=False, encoding="utf-8")
     val_df.to_csv("data/val.csv", index=False, encoding="utf-8")
     test_df.to_csv("data/test.csv", index=False, encoding="utf-8")
 
-    for name, part in [("train", train_df), ("val", val_df), ("test", test_df)]:
+    for name, part in [
+        ("train", train_df),
+        ("val", val_df),
+        ("test", test_df),
+    ]:
         counts = part["label"].value_counts().to_dict()
         print(f"{name}: {len(part)} строк, {counts}")
 

@@ -1,5 +1,5 @@
 """
-Этап 5 (бонус, +5 баллов). Ансамбль RNN + CNN с весами, подобранными на валидации.
+Этап 5. Ансамбль RNN и CNN с весами, подобранными на валидации.
 
 Идея ансамбля:
     - RNN (здесь: двунаправленный LSTM) хорошо улавливает порядок слов
@@ -31,27 +31,34 @@
 import json
 from collections import Counter
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+)
 from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader, TensorDataset
 
 from train_baseline import (
-    plot_confusion_matrix, CLASS_COLORS, INK, INK_SECONDARY, INK_MUTED, GRID, SURFACE,
+    GRID,
+    INK,
+    INK_MUTED,
+    INK_SECONDARY,
+    SURFACE,
+    plot_confusion_matrix,
 )
-
-torch.manual_seed(42)
-np.random.seed(42)
 
 MAX_LEN = 30
 EMBED_DIM = 100
 BATCH_SIZE = 64
 EPOCHS = 10
 LR = 1e-3
+MIN_FREQ = 2
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 MODEL_COLORS = {
@@ -61,88 +68,71 @@ MODEL_COLORS = {
     "Ансамбль": "#eda100",
 }
 
-# ---------------------------------------------------------------------------
-# 1. Данные и словарь
-# ---------------------------------------------------------------------------
 
-train_df = pd.read_csv("data/train.csv").dropna(subset=["clean_text"])
-val_df = pd.read_csv("data/val.csv").dropna(subset=["clean_text"])
-test_df = pd.read_csv("data/test.csv").dropna(subset=["clean_text"])
-
-le = LabelEncoder()
-y_train = le.fit_transform(train_df["label"])  # alphabetically: clickbait=0, spam=1
-y_val = le.transform(val_df["label"])
-y_test = le.transform(test_df["label"])
-print(f"Классы: {dict(zip(le.classes_, range(len(le.classes_))))}")
-
-counter = Counter()
-for text in train_df["clean_text"]:
-    counter.update(text.split())
-
-MIN_FREQ = 2
-vocab = ["<PAD>", "<UNK>"] + [w for w, c in counter.items() if c >= MIN_FREQ]
-word2id = {w: i for i, w in enumerate(vocab)}
-VOCAB_SIZE = len(vocab)
-print(f"Размер словаря (min_freq={MIN_FREQ}): {VOCAB_SIZE}")
+def build_vocabulary(texts):
+    counts = Counter(word for text in texts for word in text.split())
+    vocabulary = ["<PAD>", "<UNK>"]
+    vocabulary.extend(
+        word for word, count in counts.items() if count >= MIN_FREQ
+    )
+    return {word: index for index, word in enumerate(vocabulary)}
 
 
-def encode(text: str) -> list[int]:
-    ids = [word2id.get(w, 1) for w in text.split()[:MAX_LEN]]
-    ids += [0] * (MAX_LEN - len(ids))
-    return ids
+def encode(text: str, word_to_id: dict[str, int]) -> list[int]:
+    token_ids = [word_to_id.get(word, 1) for word in text.split()[:MAX_LEN]]
+    return token_ids + [0] * (MAX_LEN - len(token_ids))
 
 
-def to_tensor(df):
-    X = torch.tensor([encode(t) for t in df["clean_text"]], dtype=torch.long)
-    return X
+def encode_texts(texts, word_to_id):
+    return torch.tensor(
+        [encode(text, word_to_id) for text in texts], dtype=torch.long
+    )
 
-
-X_train = to_tensor(train_df)
-X_val = to_tensor(val_df)
-X_test = to_tensor(test_df)
-y_train_t = torch.tensor(y_train, dtype=torch.long)
-y_val_t = torch.tensor(y_val, dtype=torch.long)
-y_test_t = torch.tensor(y_test, dtype=torch.long)
-
-train_loader = DataLoader(TensorDataset(X_train, y_train_t), batch_size=BATCH_SIZE, shuffle=True)
-val_loader = DataLoader(TensorDataset(X_val, y_val_t), batch_size=BATCH_SIZE)
-test_loader = DataLoader(TensorDataset(X_test, y_test_t), batch_size=BATCH_SIZE)
-
-
-# ---------------------------------------------------------------------------
-# 2. Модели
-# ---------------------------------------------------------------------------
 
 class RNNClassifier(nn.Module):
     def __init__(self, vocab_size, embed_dim, hidden_dim=64, n_classes=2):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True, bidirectional=True)
+        self.lstm = nn.LSTM(
+            embed_dim, hidden_dim, batch_first=True, bidirectional=True
+        )
         self.dropout = nn.Dropout(0.3)
         self.fc = nn.Linear(hidden_dim * 2, n_classes)
 
     def forward(self, x):
         emb = self.embedding(x)
         _, (h_n, _) = self.lstm(emb)
-        # h_n: (num_directions, batch, hidden) -> конкатенируем forward/backward
+        # Объединяем состояния двух направлений LSTM.
         h = torch.cat([h_n[0], h_n[1]], dim=1)
         h = self.dropout(h)
         return self.fc(h)
 
 
 class CNNClassifier(nn.Module):
-    def __init__(self, vocab_size, embed_dim, n_filters=100, kernel_sizes=(3, 4, 5), n_classes=2):
+    def __init__(
+        self,
+        vocab_size,
+        embed_dim,
+        n_filters=100,
+        kernel_sizes=(3, 4, 5),
+        n_classes=2,
+    ):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-        self.convs = nn.ModuleList([
-            nn.Conv1d(embed_dim, n_filters, kernel_size=k, padding=k // 2) for k in kernel_sizes
-        ])
+        self.convs = nn.ModuleList(
+            [
+                nn.Conv1d(embed_dim, n_filters, kernel_size=k, padding=k // 2)
+                for k in kernel_sizes
+            ]
+        )
         self.dropout = nn.Dropout(0.3)
         self.fc = nn.Linear(n_filters * len(kernel_sizes), n_classes)
 
     def forward(self, x):
         emb = self.embedding(x).transpose(1, 2)  # (batch, embed_dim, seq_len)
-        pooled = [torch.relu(conv(emb)).max(dim=2).values for conv in self.convs]
+        pooled = [
+            torch.relu(conv(emb)).max(dim=2).values for conv in self.convs
+        ]
         h = torch.cat(pooled, dim=1)
         h = self.dropout(h)
         return self.fc(h)
@@ -151,6 +141,7 @@ class CNNClassifier(nn.Module):
 # ---------------------------------------------------------------------------
 # 3. Обучение
 # ---------------------------------------------------------------------------
+
 
 class LiveTrainingPlot:
     """
@@ -164,7 +155,10 @@ class LiveTrainingPlot:
         self.fig, (self.ax_loss, self.ax_acc) = plt.subplots(
             1, 2, figsize=(11, 4.5), facecolor=SURFACE
         )
-        for ax, title in ((self.ax_loss, "Train loss по эпохам"), (self.ax_acc, "Val accuracy по эпохам")):
+        for ax, title in (
+            (self.ax_loss, "Train loss по эпохам"),
+            (self.ax_acc, "Val accuracy по эпохам"),
+        ):
             ax.set_facecolor(SURFACE)
             ax.set_title(title, color=INK, fontsize=11)
             ax.set_xlabel("Эпоха", color=INK_SECONDARY)
@@ -174,7 +168,11 @@ class LiveTrainingPlot:
                 spine.set_visible(False)
             ax.tick_params(length=0, colors=INK_SECONDARY)
         self.ax_acc.set_ylim(0, 1.05)
-        self.fig.suptitle("Процесс обучения RNN и CNN (эпоха за эпохой)", color=INK, fontsize=13)
+        self.fig.suptitle(
+            "Процесс обучения RNN и CNN (эпоха за эпохой)",
+            color=INK,
+            fontsize=13,
+        )
 
         self.history = {}
         self.lines_loss = {}
@@ -189,7 +187,9 @@ class LiveTrainingPlot:
             pass
 
     def update(self, name, epoch, loss, val_acc):
-        h = self.history.setdefault(name, {"epoch": [], "loss": [], "val_acc": []})
+        h = self.history.setdefault(
+            name, {"epoch": [], "loss": [], "val_acc": []}
+        )
         h["epoch"].append(epoch)
         h["loss"].append(loss)
         h["val_acc"].append(val_acc)
@@ -197,10 +197,22 @@ class LiveTrainingPlot:
 
         if name not in self.lines_loss:
             (self.lines_loss[name],) = self.ax_loss.plot(
-                h["epoch"], h["loss"], color=color, linewidth=2, marker="o", markersize=4, label=name
+                h["epoch"],
+                h["loss"],
+                color=color,
+                linewidth=2,
+                marker="o",
+                markersize=4,
+                label=name,
             )
             (self.lines_acc[name],) = self.ax_acc.plot(
-                h["epoch"], h["val_acc"], color=color, linewidth=2, marker="o", markersize=4, label=name
+                h["epoch"],
+                h["val_acc"],
+                color=color,
+                linewidth=2,
+                marker="o",
+                markersize=4,
+                label=name,
             )
             self.ax_loss.legend(frameon=False, labelcolor=INK_SECONDARY)
             self.ax_acc.legend(frameon=False, labelcolor=INK_SECONDARY)
@@ -237,11 +249,11 @@ def evaluate(model, loader):
     return correct / total
 
 
-def train_model(model, name, live_plot=None):
+def train_model(model, name, train_loader, val_loader, live_plot=None):
     model.to(DEVICE)
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
     criterion = nn.CrossEntropyLoss()
-    best_val_acc = 0.0
+    best_val_acc = float("-inf")
     best_state = None
 
     for epoch in range(1, EPOCHS + 1):
@@ -258,7 +270,10 @@ def train_model(model, name, live_plot=None):
 
         avg_loss = total_loss / len(train_loader.dataset)
         val_acc = evaluate(model, val_loader)
-        print(f"[{name}] epoch {epoch}/{EPOCHS}  loss={avg_loss:.4f}  val_acc={val_acc:.4f}")
+        print(
+            f"[{name}] epoch {epoch}/{EPOCHS}  loss={avg_loss:.4f}  "
+            f"val_acc={val_acc:.4f}"
+        )
         if live_plot is not None:
             live_plot.update(name, epoch, avg_loss, val_acc)
         if val_acc > best_val_acc:
@@ -269,123 +284,197 @@ def train_model(model, name, live_plot=None):
     return model
 
 
-def get_probs(model, X):
+def get_probs(model, inputs):
     model.eval()
     with torch.no_grad():
-        logits = model(X.to(DEVICE))
+        logits = model(inputs.to(DEVICE))
         probs = torch.softmax(logits, dim=1).cpu().numpy()
     return probs
 
 
-live_plot = LiveTrainingPlot()
+def select_ensemble_weight(labels, rnn_probs, cnn_probs):
+    best_weight, best_accuracy = 0.0, float("-inf")
+    for weight in np.arange(0.0, 1.01, 0.05):
+        probabilities = weight * rnn_probs + (1 - weight) * cnn_probs
+        accuracy = accuracy_score(labels, probabilities.argmax(axis=1))
+        if accuracy > best_accuracy:
+            best_weight, best_accuracy = weight, accuracy
+    return best_weight, best_accuracy
 
-print("\n--- Обучение RNN ---")
-rnn_model = RNNClassifier(VOCAB_SIZE, EMBED_DIM)
-rnn_model = train_model(rnn_model, "RNN", live_plot)
 
-print("\n--- Обучение CNN ---")
-cnn_model = CNNClassifier(VOCAB_SIZE, EMBED_DIM)
-cnn_model = train_model(cnn_model, "CNN", live_plot)
-
-live_plot.save("results/training_curves.png")
-print("\nГрафик обучения сохранён: results/training_curves.png")
-
-# ---------------------------------------------------------------------------
-# 4. Подбор веса ансамбля на валидации
-# ---------------------------------------------------------------------------
-
-rnn_val_probs = get_probs(rnn_model, X_val)
-cnn_val_probs = get_probs(cnn_model, X_val)
-rnn_test_probs = get_probs(rnn_model, X_test)
-cnn_test_probs = get_probs(cnn_model, X_test)
-
-best_w, best_acc = 0.5, 0.0
-for w in np.arange(0.0, 1.01, 0.05):
-    mix = w * rnn_val_probs + (1 - w) * cnn_val_probs
-    acc = accuracy_score(y_val, mix.argmax(axis=1))
-    if acc > best_acc:
-        best_acc, best_w = acc, w
-
-print(f"\nЛучший вес на валидации: w_rnn={best_w:.2f}, w_cnn={1 - best_w:.2f} (val_acc={best_acc:.4f})")
-
-rnn_test_acc = accuracy_score(y_test, rnn_test_probs.argmax(axis=1))
-cnn_test_acc = accuracy_score(y_test, cnn_test_probs.argmax(axis=1))
-ensemble_test_probs = best_w * rnn_test_probs + (1 - best_w) * cnn_test_probs
-ensemble_test_pred = ensemble_test_probs.argmax(axis=1)
-ensemble_test_acc = accuracy_score(y_test, ensemble_test_pred)
-
-with open("results/baseline_metrics.json", encoding="utf-8") as f:
-    baseline_acc = json.load(f)["test_accuracy"]
-
-print(f"\nAccuracy на тесте:")
-print(f"  Baseline (TF-IDF+LogReg): {baseline_acc:.4f}")
-print(f"  RNN:                      {rnn_test_acc:.4f}")
-print(f"  CNN:                      {cnn_test_acc:.4f}")
-print(f"  Ансамбль (RNN+CNN):       {ensemble_test_acc:.4f}")
-
-print("\nClassification report ансамбля (test):")
-print(classification_report(y_test, ensemble_test_pred, target_names=le.classes_))
-
-# ---------------------------------------------------------------------------
-# 5. Графики и сохранение результатов
-# ---------------------------------------------------------------------------
-
-labels = list(le.classes_)
-cm = confusion_matrix(y_test, ensemble_test_pred)
-plot_confusion_matrix(
-    cm, labels, "results/ensemble_confusion_matrix.png",
-    "Ансамбль RNN+CNN: confusion matrix",
-)
-
-fig, ax = plt.subplots(figsize=(6, 4.5), facecolor=SURFACE)
-ax.set_facecolor(SURFACE)
-names = ["Baseline", "RNN", "CNN", "Ансамбль"]
-values = [baseline_acc, rnn_test_acc, cnn_test_acc, ensemble_test_acc]
-colors = [MODEL_COLORS[n] for n in names]
-bars = ax.bar(names, values, color=colors, width=0.55)
-ax.bar_label(bars, fmt="%.3f", padding=3, color=INK_SECONDARY, fontsize=10)
-ax.set_ylim(0, 1.08)
-ax.set_ylabel("Accuracy на тесте", color=INK_SECONDARY)
-ax.set_title("Сравнение моделей классификации", color=INK, fontsize=12, pad=12)
-ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
-ax.set_axisbelow(True)
-for spine in ax.spines.values():
-    spine.set_visible(False)
-ax.tick_params(length=0, colors=INK_SECONDARY)
-fig.tight_layout()
-fig.savefig("results/model_comparison.png", dpi=150, facecolor=SURFACE)
-plt.close(fig)
-
-test_df = test_df.copy()
-test_df["predicted"] = le.inverse_transform(ensemble_test_pred)
-mistakes = test_df[test_df["label"] != test_df["predicted"]]
-mistakes[["text", "clean_text", "label", "predicted", "is_noisy", "is_label_flipped"]].to_csv(
-    "results/ensemble_misclassified.csv", index=False, encoding="utf-8"
-)
-print(f"\nОшибок ансамбля на тесте: {len(mistakes)} из {len(test_df)}")
-
-with open("results/ensemble_metrics.json", "w", encoding="utf-8") as f:
-    json.dump(
-        {
-            "baseline_test_accuracy": baseline_acc,
-            "rnn_test_accuracy": rnn_test_acc,
-            "cnn_test_accuracy": cnn_test_acc,
-            "ensemble_test_accuracy": ensemble_test_acc,
-            "best_weight_rnn": float(best_w),
-            "best_weight_cnn": float(1 - best_w),
-            "vocab_size": VOCAB_SIZE,
-            "n_errors_ensemble": int(len(mistakes)),
-        },
-        f,
-        ensure_ascii=False,
-        indent=2,
+def plot_model_comparison(values):
+    fig, ax = plt.subplots(figsize=(6, 4.5), facecolor=SURFACE)
+    ax.set_facecolor(SURFACE)
+    names = ["Baseline", "RNN", "CNN", "Ансамбль"]
+    colors = [MODEL_COLORS[n] for n in names]
+    bars = ax.bar(names, values, color=colors, width=0.55)
+    ax.bar_label(bars, fmt="%.3f", padding=3, color=INK_SECONDARY, fontsize=10)
+    ax.set_ylim(0, 1.08)
+    ax.set_ylabel("Accuracy на тесте", color=INK_SECONDARY)
+    ax.set_title(
+        "Сравнение моделей классификации", color=INK, fontsize=12, pad=12
     )
-print("Сохранено: results/model_comparison.png, results/ensemble_confusion_matrix.png,")
-print("           results/ensemble_misclassified.csv, results/ensemble_metrics.json")
+    ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.tick_params(length=0, colors=INK_SECONDARY)
+    fig.tight_layout()
+    fig.savefig("results/model_comparison.png", dpi=150, facecolor=SURFACE)
+    plt.close(fig)
 
-print("\nОкно с графиком обучения осталось открытым — закройте его, чтобы завершить скрипт.")
-try:
-    plt.ioff()
-    plt.show(block=True)
-except Exception:
-    pass
+
+def main():
+    torch.manual_seed(42)
+    np.random.seed(42)
+
+    train_df = pd.read_csv("data/train.csv").dropna(subset=["clean_text"])
+    val_df = pd.read_csv("data/val.csv").dropna(subset=["clean_text"])
+    test_df = pd.read_csv("data/test.csv").dropna(subset=["clean_text"])
+
+    label_encoder = LabelEncoder()
+    y_train = label_encoder.fit_transform(train_df["label"])
+    y_val = label_encoder.transform(val_df["label"])
+    y_test = label_encoder.transform(test_df["label"])
+    class_ids = {
+        label: index for index, label in enumerate(label_encoder.classes_)
+    }
+    print(f"Классы: {class_ids}")
+
+    word_to_id = build_vocabulary(train_df["clean_text"])
+    vocab_size = len(word_to_id)
+    print(f"Размер словаря (min_freq={MIN_FREQ}): {vocab_size}")
+    train_inputs = encode_texts(train_df["clean_text"], word_to_id)
+    val_inputs = encode_texts(val_df["clean_text"], word_to_id)
+    test_inputs = encode_texts(test_df["clean_text"], word_to_id)
+
+    train_loader = DataLoader(
+        TensorDataset(
+            train_inputs, torch.as_tensor(y_train, dtype=torch.long)
+        ),
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+    )
+    val_loader = DataLoader(
+        TensorDataset(val_inputs, torch.as_tensor(y_val, dtype=torch.long)),
+        batch_size=BATCH_SIZE,
+    )
+
+    live_plot = LiveTrainingPlot()
+
+    print("\n--- Обучение RNN ---")
+    rnn_model = RNNClassifier(vocab_size, EMBED_DIM)
+    rnn_model = train_model(
+        rnn_model, "RNN", train_loader, val_loader, live_plot
+    )
+
+    print("\n--- Обучение CNN ---")
+    cnn_model = CNNClassifier(vocab_size, EMBED_DIM)
+    cnn_model = train_model(
+        cnn_model, "CNN", train_loader, val_loader, live_plot
+    )
+
+    live_plot.save("results/training_curves.png")
+    print("\nГрафик обучения сохранён: results/training_curves.png")
+
+    rnn_val_probs = get_probs(rnn_model, val_inputs)
+    cnn_val_probs = get_probs(cnn_model, val_inputs)
+    rnn_test_probs = get_probs(rnn_model, test_inputs)
+    cnn_test_probs = get_probs(cnn_model, test_inputs)
+
+    best_w, best_acc = select_ensemble_weight(
+        y_val, rnn_val_probs, cnn_val_probs
+    )
+    print(
+        f"\nЛучший вес на валидации: w_rnn={best_w:.2f}, "
+        f"w_cnn={1 - best_w:.2f} (val_acc={best_acc:.4f})"
+    )
+
+    rnn_test_acc = accuracy_score(y_test, rnn_test_probs.argmax(axis=1))
+    cnn_test_acc = accuracy_score(y_test, cnn_test_probs.argmax(axis=1))
+    ensemble_test_probs = (
+        best_w * rnn_test_probs + (1 - best_w) * cnn_test_probs
+    )
+    ensemble_test_pred = ensemble_test_probs.argmax(axis=1)
+    ensemble_test_acc = accuracy_score(y_test, ensemble_test_pred)
+
+    with open("results/baseline_metrics.json", encoding="utf-8") as f:
+        baseline_acc = json.load(f)["test_accuracy"]
+
+    print("\nAccuracy на тесте:")
+    print(f"  Baseline (TF-IDF+LogReg): {baseline_acc:.4f}")
+    print(f"  RNN:                      {rnn_test_acc:.4f}")
+    print(f"  CNN:                      {cnn_test_acc:.4f}")
+    print(f"  Ансамбль (RNN+CNN):       {ensemble_test_acc:.4f}")
+
+    print("\nClassification report ансамбля (test):")
+    print(
+        classification_report(
+            y_test, ensemble_test_pred, target_names=label_encoder.classes_
+        )
+    )
+
+    labels = list(label_encoder.classes_)
+    cm = confusion_matrix(y_test, ensemble_test_pred)
+    plot_confusion_matrix(
+        cm,
+        labels,
+        "results/ensemble_confusion_matrix.png",
+        "Ансамбль RNN+CNN: confusion matrix",
+    )
+
+    plot_model_comparison(
+        [baseline_acc, rnn_test_acc, cnn_test_acc, ensemble_test_acc]
+    )
+
+    test_df = test_df.copy()
+    test_df["predicted"] = label_encoder.inverse_transform(ensemble_test_pred)
+    mistakes = test_df[test_df["label"] != test_df["predicted"]]
+    mistake_columns = [
+        "text",
+        "clean_text",
+        "label",
+        "predicted",
+        "is_noisy",
+        "is_label_flipped",
+    ]
+    mistakes[mistake_columns].to_csv(
+        "results/ensemble_misclassified.csv", index=False, encoding="utf-8"
+    )
+    print(f"\nОшибок ансамбля на тесте: {len(mistakes)} из {len(test_df)}")
+
+    with open("results/ensemble_metrics.json", "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "baseline_test_accuracy": baseline_acc,
+                "rnn_test_accuracy": rnn_test_acc,
+                "cnn_test_accuracy": cnn_test_acc,
+                "ensemble_test_accuracy": ensemble_test_acc,
+                "best_weight_rnn": float(best_w),
+                "best_weight_cnn": float(1 - best_w),
+                "vocab_size": vocab_size,
+                "n_errors_ensemble": int(len(mistakes)),
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+    print(
+        "Сохранено: results/model_comparison.png, "
+        "results/ensemble_confusion_matrix.png,"
+    )
+    print(
+        "           results/ensemble_misclassified.csv, "
+        "results/ensemble_metrics.json"
+    )
+
+    print("\nЗакройте окно с графиком обучения, чтобы завершить скрипт.")
+    try:
+        plt.ioff()
+        plt.show(block=True)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()

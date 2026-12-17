@@ -28,13 +28,18 @@
 """
 
 import json
-import pandas as pd
+
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+)
 
 # Единая цветовая схема для всего проекта: spam = синий, clickbait = оранжевый.
 # Используется на всех графиках (baseline, нейросети, ансамбль), чтобы цвет
@@ -55,7 +60,7 @@ BLUE_SEQUENTIAL = LinearSegmentedColormap.from_list(
 def plot_confusion_matrix(cm, labels, out_path, title):
     fig, ax = plt.subplots(figsize=(5, 4.5), facecolor=SURFACE)
     ax.set_facecolor(SURFACE)
-    im = ax.imshow(cm, cmap=BLUE_SEQUENTIAL)
+    ax.imshow(cm, cmap=BLUE_SEQUENTIAL)
 
     ax.set_xticks(range(len(labels)))
     ax.set_yticks(range(len(labels)))
@@ -70,8 +75,16 @@ def plot_confusion_matrix(cm, labels, out_path, title):
         for j in range(cm.shape[1]):
             value = cm[i, j]
             text_color = SURFACE if value > vmax * 0.5 else INK
-            ax.text(j, i, str(value), ha="center", va="center",
-                     color=text_color, fontsize=13, fontweight="bold")
+            ax.text(
+                j,
+                i,
+                str(value),
+                ha="center",
+                va="center",
+                color=text_color,
+                fontsize=13,
+                fontweight="bold",
+            )
 
     for spine in ax.spines.values():
         spine.set_visible(False)
@@ -93,12 +106,21 @@ def plot_per_class_metrics(report_dict, labels, out_path, title):
     for i, label in enumerate(labels):
         values = [report_dict[label][m] for m in metrics]
         offset = (i - (len(labels) - 1) / 2) * width
-        bars = ax.bar(x + offset, values, width, label=label,
-                       color=CLASS_COLORS.get(label, INK_MUTED))
-        ax.bar_label(bars, fmt="%.2f", padding=3, color=INK_SECONDARY, fontsize=9)
+        bars = ax.bar(
+            x + offset,
+            values,
+            width,
+            label=label,
+            color=CLASS_COLORS.get(label, INK_MUTED),
+        )
+        ax.bar_label(
+            bars, fmt="%.2f", padding=3, color=INK_SECONDARY, fontsize=9
+        )
 
     ax.set_xticks(x)
-    ax.set_xticklabels(["Precision", "Recall", "F1-score"], color=INK_SECONDARY)
+    ax.set_xticklabels(
+        ["Precision", "Recall", "F1-score"], color=INK_SECONDARY
+    )
     ax.set_ylim(0, 1.08)
     ax.set_ylabel("Значение", color=INK_SECONDARY)
     ax.set_title(title, color=INK, fontsize=12, pad=12)
@@ -114,25 +136,26 @@ def plot_per_class_metrics(report_dict, labels, out_path, title):
     fig.savefig(out_path, dpi=150, facecolor=SURFACE)
     plt.close(fig)
 
+
 def main():
     train_df = pd.read_csv("data/train.csv").dropna(subset=["clean_text"])
     val_df = pd.read_csv("data/val.csv").dropna(subset=["clean_text"])
     test_df = pd.read_csv("data/test.csv").dropna(subset=["clean_text"])
 
     vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_df=0.95)
-    X_train = vectorizer.fit_transform(train_df["clean_text"])
-    X_val = vectorizer.transform(val_df["clean_text"])
-    X_test = vectorizer.transform(test_df["clean_text"])
+    train_features = vectorizer.fit_transform(train_df["clean_text"])
+    val_features = vectorizer.transform(val_df["clean_text"])
+    test_features = vectorizer.transform(test_df["clean_text"])
 
     y_train = train_df["label"]
     y_val = val_df["label"]
     y_test = test_df["label"]
 
     model = LogisticRegression(max_iter=1000, C=5.0)
-    model.fit(X_train, y_train)
+    model.fit(train_features, y_train)
 
-    val_pred = model.predict(X_val)
-    test_pred = model.predict(X_test)
+    val_pred = model.predict(val_features)
+    test_pred = model.predict(test_features)
 
     val_acc = accuracy_score(y_val, val_pred)
     test_acc = accuracy_score(y_test, test_pred)
@@ -149,14 +172,21 @@ def main():
 
     report_dict = classification_report(y_test, test_pred, output_dict=True)
     plot_confusion_matrix(
-        cm, labels, "results/baseline_confusion_matrix.png",
+        cm,
+        labels,
+        "results/baseline_confusion_matrix.png",
         "Baseline (TF-IDF + LogReg): confusion matrix",
     )
     plot_per_class_metrics(
-        report_dict, labels, "results/baseline_metrics.png",
+        report_dict,
+        labels,
+        "results/baseline_metrics.png",
         "Baseline (TF-IDF + LogReg): метрики по классам",
     )
-    print("Графики сохранены: results/baseline_confusion_matrix.png, results/baseline_metrics.png")
+    print(
+        "Графики сохранены: results/baseline_confusion_matrix.png, "
+        "results/baseline_metrics.png"
+    )
 
     # Сохраняем ошибки классификации для этапа анализа ошибок
     test_df = test_df.copy()
@@ -180,7 +210,10 @@ def main():
             ensure_ascii=False,
             indent=2,
         )
-    print("Сохранено: results/baseline_misclassified.csv, results/baseline_metrics.json")
+    print(
+        "Сохранено: results/baseline_misclassified.csv, "
+        "results/baseline_metrics.json"
+    )
 
 
 if __name__ == "__main__":
