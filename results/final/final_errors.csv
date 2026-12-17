@@ -1,0 +1,2 @@
+model,text,expected,predicted
+cnn,"Что будет, если отказаться от сахара на месяц? Оттвет вас удивит",clickbait,spam
